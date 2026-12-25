@@ -20,15 +20,14 @@ class Section:
 @dataclass(frozen=True, slots=True)
 class Symbol:
     name: str
-    address: int
+    address: int | None
     module: str = ""
     alternate_address: int | None = None
 
     @property
     def addresses(self) -> tuple[int, ...]:
-        if self.alternate_address is None or self.alternate_address == self.address:
-            return (self.address,)
-        return (self.address, self.alternate_address)
+        known = (self.address, self.alternate_address)
+        return tuple(dict.fromkeys(address for address in known if address is not None))
 
 
 @dataclass(frozen=True, slots=True)

@@ -157,3 +157,10 @@ def test_function_lookup_handles_overlaps_and_gaps(snapshot: Snapshot) -> None:
     snapshot = replace(snapshot, functions=(inner,))
     assert snapshot.function_at(0x401009) is inner
     assert snapshot.function_at(0x40100C) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"), [("0123", 123), ("4096", 4096), ("0x401000", 0x401000)]
+)
+def test_function_address_formats(value: str, expected: int) -> None:
+    assert cli._parser().parse_args(["--function", value]).function == expected

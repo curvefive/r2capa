@@ -18,6 +18,11 @@ from r2capa.runner import AnalysisResult, analyze, render
 from r2capa.snapshot import AnalysisRequiredError, R2Client, SnapshotBuilder
 
 
+def _function_address(value: str) -> int:
+    # Not int(value, 0): that rejects the zero-padded decimals the r2 command accepts.
+    return int(value, 16 if value.lower().startswith("0x") else 10)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="r2capa", description="run capa on a radare2 analysis")
     parser.add_argument("--file", type=Path, help="open a file in a new r2 session")
@@ -26,7 +31,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-f",
         "--function",
-        type=lambda value: int(value, 0),
+        type=_function_address,
         help="analyze the function containing this address",
     )
     parser.add_argument("-j", "--json", action="store_true", help="emit capa ResultDocument JSON")

@@ -16,6 +16,7 @@ from capa.features.common import (
     FORMAT_PE,
     MAX_BYTES_FEATURE_SIZE,
     OS,
+    OS_ANDROID,
     OS_LINUX,
     OS_MACOS,
     OS_WINDOWS,
@@ -48,9 +49,12 @@ from capa.features.insn import (
 from r2capa.model import BasicBlock, Function, Instruction, Snapshot, Symbol
 
 _STACK_REGISTERS = {"bp", "ebp", "rbp", "sp", "esp", "rsp"}
+_STACK_POINTERS = {"sp", "esp", "rsp"}
 _PC_REGISTERS = {"eip", "rip"}
+_OPERAND_WRITE = 2  # bit in r2's opex "rw" field
 _CALL_KINDS = {"call", "ccall", "icall", "ircall", "rcall", "ucall"}
-_JUMP_KINDS = {"cjmp", "ijmp", "jmp", "mjmp", "rjmp", "ujmp"}
+_JUMP_KINDS = {"cjmp", "ijmp", "irjmp", "jmp", "mjmp", "rjmp", "ujmp"}
+_XOR_MNEMONICS = {"pxor", "xor", "xorpd", "xorps"}
 _GENERIC_FUNCTION_PREFIXES = ("fcn.", "loc.", "sub.")
 _STACK_WRITE_RE = re.compile(
     r"\bmov\w*\s+(?:\w+\s+)?\[[^\]]*(?:bp|sp)[^\]]*\]\s*,\s*(0x[0-9a-f]+|\d+)",
@@ -60,6 +64,10 @@ _STACK_WRITE_RE = re.compile(
 
 def _address(value: int) -> AbsoluteVirtualAddress:
     return AbsoluteVirtualAddress(value)
+
+
+def _symbol_location(symbol: Symbol) -> Address:
+    return NO_ADDRESS if symbol.address is None else _address(symbol.address)
 
 
 def _symbol_names(symbol: Symbol) -> tuple[str, ...]:
@@ -111,12 +119,11 @@ def _operand_registers(operand: dict[str, Any]) -> set[str]:
 
 
 def _is_stack_adjustment(instruction: Instruction) -> bool:
-    operands = instruction.operands
-    return (
-        instruction.mnemonic in {"add", "sub"}
-        and bool(operands)
-        and _operand_type(operands[0]) == "reg"
-        and bool(_operand_registers(operands[0]) & _STACK_REGISTERS)
+    return any(
+        _operand_type(operand) == "reg"
+        and operand.get("value") in _STACK_POINTERS
+        and operand.get("rw", 0) & _OPERAND_WRITE
+        for operand in instruction.operands[:1]
     )
 
 
@@ -127,13 +134,10 @@ def _has_stack_reference(instruction: Instruction) -> bool:
 
 
 def _is_indirect(instruction: Instruction) -> bool:
-    if instruction.kind in {"ucall", "icall", "ircall"}:
-        return True
-    if instruction.kind not in _CALL_KINDS:
+    if instruction.kind not in _CALL_KINDS or instruction.jump is not None:
         return False
-    return instruction.jump is None and any(
-        _operand_type(operand) in {"mem", "reg"} for operand in instruction.operands[:1]
-    )
+    # Calls through a fixed slot, such as an import table entry, have no base register.
+    return any(_operand_registers(operand) - _PC_REGISTERS for operand in instruction.operands[:1])
 
 
 def _has_loop(function: Function) -> bool:
@@ -191,6 +195,13 @@ class Radare2FeatureExtractor(StaticFeatureExtractor):  # type: ignore[misc]
             names = _symbol_names(symbol)
             for address in symbol.addresses:
                 self._api_names[address] = names
+        # Compilers often route import calls through a one-instruction jump thunk.
+        for function in snapshot.functions:
+            instructions = function.instructions
+            if len(instructions) == 1 and instructions[0].kind in _JUMP_KINDS:
+                target = instructions[0].jump or instructions[0].ptr
+                if target is not None and target in self._api_names:
+                    self._api_names.setdefault(function.address, self._api_names[target])
         for address, name in snapshot.analyst_apis.items():
             self._api_names[address] = (name,)
         self._callers: dict[int, list[int]] = defaultdict(list)
@@ -218,6 +229,8 @@ class Radare2FeatureExtractor(StaticFeatureExtractor):  # type: ignore[misc]
             yield OS(OS_WINDOWS), NO_ADDRESS
         elif os_name == "linux":
             yield OS(OS_LINUX), NO_ADDRESS
+        elif os_name == "android":
+            yield OS(OS_ANDROID), NO_ADDRESS
         elif os_name in {"darwin", "macos", "osx"}:
             yield OS(OS_MACOS), NO_ADDRESS
 
@@ -226,9 +239,9 @@ class Radare2FeatureExtractor(StaticFeatureExtractor):  # type: ignore[misc]
             yield Section(section.name), _address(section.vaddr)
         for symbol in self.snapshot.imports:
             for name in _symbol_names(symbol):
-                yield Import(name), _address(symbol.address)
+                yield Import(name), _symbol_location(symbol)
         for symbol in self.snapshot.exports:
-            yield Export(symbol.name), _address(symbol.address)
+            yield Export(symbol.name), _symbol_location(symbol)
         for entry in self.snapshot.strings:
             location: Address = (
                 FileOffsetAddress(entry.paddr) if entry.paddr >= 0 else _address(entry.vaddr)
@@ -325,20 +338,28 @@ class Radare2FeatureExtractor(StaticFeatureExtractor):  # type: ignore[misc]
         for name in self._api_names.get(target, ()):
             yield API(name), location
 
+    def _is_mapped_address(self, value: int) -> bool:
+        # Small values stay constants: position-independent images can map them too.
+        return value >= MAX_STRUCTURE_SIZE and self.snapshot.section_at(value) is not None
+
     def _extract_numbers_and_offsets(
         self, instruction: Instruction, location: Address
     ) -> Iterator[tuple[Feature, Address]]:
-        if (
+        skip_numbers = (
             instruction.mnemonic.startswith("ret")
             or instruction.kind in _CALL_KINDS | _JUMP_KINDS
             or _is_stack_adjustment(instruction)
-        ):
-            return
+        )
         for index, operand in enumerate(instruction.operands):
             operand_type = _operand_type(operand)
             if operand_type in {"imm", "immediate"}:
                 value = _operand_integer(operand, "value", "imm")
-                if value is None:
+                if value is None or skip_numbers:
+                    continue
+                if value < 0:
+                    # r2 sign-extends some immediates; capa rules use the unsigned form.
+                    value &= (1 << (8 * operand.get("size", 8))) - 1
+                if self._is_mapped_address(value):
                     continue
                 yield Number(value), location
                 yield OperandNumber(index, value), location
@@ -346,16 +367,20 @@ class Radare2FeatureExtractor(StaticFeatureExtractor):  # type: ignore[misc]
                     yield Offset(value), location
                     yield OperandOffset(index, value), location
             elif operand_type in {"mem", "memory"}:
-                # Structure offsets need a base register; skip frame, PC-relative,
+                # Structure offsets need a register; skip frame, PC-relative,
                 # and absolute references, matching capa's other backends.
                 registers = _operand_registers(operand)
                 if not registers or registers & (_STACK_REGISTERS | _PC_REGISTERS):
                     continue
-                displacement = _operand_integer(operand, "disp", "displacement")
-                if displacement is None:
-                    displacement = 0
+                displacement = _operand_integer(operand, "disp", "displacement") or 0
+                if self._is_mapped_address(displacement):
+                    continue
                 yield Offset(displacement), location
                 yield OperandOffset(index, displacement), location
+                if instruction.mnemonic == "lea" and "index" not in operand:
+                    # `lea eax, [ebx + 1]` is commonly plain arithmetic.
+                    yield Number(displacement), location
+                    yield OperandNumber(index, displacement), location
 
     def _extract_references(
         self, instruction: Instruction, location: Address
@@ -364,6 +389,8 @@ class Radare2FeatureExtractor(StaticFeatureExtractor):  # type: ignore[misc]
             return
         if value := self._strings.get(instruction.ptr):
             yield String(value), location
+        elif instruction.kind in _CALL_KINDS | _JUMP_KINDS:
+            return  # the pointer is an import or function table slot, not data
         elif data := self.snapshot.data.get(instruction.ptr):
             candidate = data[:MAX_BYTES_FEATURE_SIZE]
             if candidate and any(candidate):
@@ -388,8 +415,12 @@ class Radare2FeatureExtractor(StaticFeatureExtractor):  # type: ignore[misc]
             yield Characteristic("gs access"), location
         if re.search(r"\b(?:fs:\s*\[?(?:0x)?30|gs:\s*\[?(?:0x)?60)\b", opcode):
             yield Characteristic("peb access"), location
-        if instruction.mnemonic == "xor" and len(instruction.operands) >= 2:
-            first, second = instruction.operands[:2]
+        if instruction.mnemonic in _XOR_MNEMONICS and len(instruction.operands) >= 2:
+            # Ignore "rw": r2 marks the destination read-write and the source read-only.
+            first, second = (
+                {key: value for key, value in operand.items() if key != "rw"}
+                for operand in instruction.operands[:2]
+            )
             if first != second and not _has_stack_reference(instruction):
                 yield Characteristic("nzxor"), location
         if instruction.kind in _CALL_KINDS | _JUMP_KINDS and instruction.jump is not None:

@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+from capa.features.common import MAX_BYTES_FEATURE_SIZE
+
 from r2capa.model import BasicBlock, Function, Instruction, Section, Snapshot, StringEntry, Symbol
+
+_ESCAPE_RE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|([\\\"abefnrtv]))")
+_ESCAPES = dict(zip("abefnrtv", "\a\b\x1b\f\n\r\t\v", strict=True))
 
 
 class R2Client(Protocol):
@@ -48,6 +54,17 @@ def _records(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
     return [cast(dict[str, Any], record) for record in value if isinstance(record, dict)]
+
+
+def _unescape(value: str) -> str:
+    """Undo the display escaping r2 applies to strings, even in JSON output."""
+
+    def replace(match: re.Match[str]) -> str:
+        if digits := match[1] or match[2]:
+            return chr(int(digits, 16))
+        return _ESCAPES.get(match[3], match[3])
+
+    return _ESCAPE_RE.sub(replace, value)
 
 
 def _hash_file(path: str) -> tuple[str, str, str]:
@@ -101,10 +118,11 @@ class SnapshotBuilder:
         bin_info = info.get("bin", {}) if isinstance(info.get("bin"), dict) else {}
         path = str(core_info.get("file") or bin_info.get("file") or "<radare2-session>")
         arch, bits = _arch_name(bin_info)
+        binary_format = _format_name(bin_info)
 
         sections = self._sections()
-        imports = self._symbols("iij", import_symbols=True)
-        exports = self._symbols("iEj", import_symbols=False)
+        imports = self._imports(binary_format)
+        exports = self._exports()
         strings = self._strings()
         functions = self._functions()
         if not functions:
@@ -115,7 +133,7 @@ class SnapshotBuilder:
         return Snapshot(
             path=path,
             base_address=_integer(_first_present(bin_info.get("baddr"), core_info.get("baseaddr"))),
-            format=_format_name(bin_info),
+            format=binary_format,
             arch=arch,
             bits=bits,
             os=str(bin_info.get("os") or "unknown").lower(),
@@ -144,25 +162,43 @@ class SnapshotBuilder:
             )
         return tuple(result)
 
-    def _symbols(self, command: str, *, import_symbols: bool) -> tuple[Symbol, ...]:
+    def _imports(self, binary_format: str) -> tuple[Symbol, ...]:
+        # ELF calls may go straight through the GOT, whose slots only relocations list.
+        # PE relocation addresses are unrelated, and "plt" is already the import slot.
+        slots = {}
+        if binary_format == "elf":
+            for record in _records(self.r2.cmdj("irj")):
+                if name := record.get("name"):
+                    slots[str(name)] = _optional_integer(record.get("vaddr"))
         result = []
-        for record in _records(self.r2.cmdj(command)):
-            primary = record.get("plt") if import_symbols else record.get("vaddr")
-            alternate = record.get("vaddr") if import_symbols else None
+        for record in _records(self.r2.cmdj("iij")):
+            name = str(record.get("name") or record.get("realname") or "")
+            slot = _optional_integer(record.get("vaddr")) or slots.get(name)
             result.append(
                 Symbol(
-                    name=str(record.get("name") or record.get("realname") or ""),
-                    address=_integer(primary or record.get("paddr")),
+                    name=name,
+                    # Zero means unresolved: an import never lives at address zero.
+                    address=_optional_integer(record.get("plt")) or slot,
                     module=str(record.get("libname") or record.get("lib") or ""),
-                    alternate_address=_optional_integer(alternate),
+                    alternate_address=slot,
                 )
             )
+        return tuple(symbol for symbol in result if symbol.name)
+
+    def _exports(self) -> tuple[Symbol, ...]:
+        result = (
+            Symbol(
+                name=str(record.get("name") or record.get("realname") or ""),
+                address=_optional_integer(record.get("vaddr")),
+            )
+            for record in _records(self.r2.cmdj("iEj"))
+        )
         return tuple(symbol for symbol in result if symbol.name)
 
     def _strings(self) -> tuple[StringEntry, ...]:
         return tuple(
             StringEntry(
-                value=str(record.get("string", "")),
+                value=_unescape(str(record.get("string", ""))),
                 vaddr=_integer(record.get("vaddr")),
                 paddr=_integer(record.get("paddr"), default=-1),
             )
@@ -277,7 +313,7 @@ class SnapshotBuilder:
         }
         data = {}
         for pointer in sorted(pointers):
-            raw = self.r2.cmdj(f"pxj 32 @ {pointer:#x}")
+            raw = self.r2.cmdj(f"pxj {MAX_BYTES_FEATURE_SIZE} @ {pointer:#x}")
             if isinstance(raw, list) and raw:
                 values = [_integer(value) & 0xFF for value in raw]
                 data[pointer] = bytes(values)

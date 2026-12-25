@@ -4,9 +4,9 @@ import sys
 from dataclasses import replace
 
 import pytest
-from capa.features.address import AbsoluteVirtualAddress, FileOffsetAddress
+from capa.features.address import NO_ADDRESS, AbsoluteVirtualAddress, FileOffsetAddress
 from capa.features.basicblock import BasicBlock
-from capa.features.common import OS, Arch, Characteristic, Format, String
+from capa.features.common import OS, Arch, Bytes, Characteristic, Format, String
 from capa.features.file import Export, FunctionName, Import, Section
 from capa.features.insn import API, Mnemonic, Number, Offset
 
@@ -156,7 +156,12 @@ def test_stack_adjustment_is_not_a_number(snapshot: Snapshot) -> None:
         4,
         "add",
         "add rsp, 0x28",
-        opex={"operands": [{"type": "reg", "value": "rsp"}, {"type": "imm", "value": 0x28}]},
+        opex={
+            "operands": [
+                {"type": "reg", "value": "rsp", "rw": 3},
+                {"type": "imm", "value": 0x28, "rw": 0},
+            ]
+        },
     )
     features = _insn_features(snapshot, instruction)
 
@@ -200,3 +205,57 @@ def test_imports_without_module_have_no_empty_prefix(snapshot: Snapshot) -> None
 
     assert "__stack_chk_fail" in imports
     assert not any(str(name).startswith(".") for name in imports)
+
+
+def test_real_r2_operand_shapes(snapshot: Snapshot) -> None:
+    def features(mnemonic: str, kind: str, *operands: dict[str, object], ptr: int | None = None):
+        return _insn_features(
+            snapshot,
+            Instruction(
+                0x401000, 4, mnemonic, mnemonic, kind, ptr=ptr, opex={"operands": list(operands)}
+            ),
+        )
+
+    eax_rw = {"type": "reg", "value": "eax", "size": 4, "rw": 3}
+    eax_r = {"type": "reg", "value": "eax", "size": 4, "rw": 1}
+    minus_one = {"type": "imm", "value": -1, "size": 4, "rw": 0}
+    vtable = {"type": "mem", "base": "rbx", "disp": 0x18, "size": 8, "rw": 1}
+    slot = {"type": "mem", "base": "rip", "disp": 0x100, "size": 8, "rw": 1}
+    address = {"type": "imm", "value": 0x401800, "size": 4, "rw": 0}
+
+    assert "nzxor" not in _values(features("xor", "xor", eax_rw, eax_r), Characteristic)
+    assert _values(features("cmp", "cmp", eax_r, minus_one), Number) == {0xFFFFFFFF}
+    assert not _values(features("push", "push", address), Number)
+    assert _values(features("lea", "lea", eax_rw, vtable), Number) == {0x18}
+
+    virtual_call = features("call", "ircall", vtable)
+    assert _values(virtual_call, Offset) == {0x18}
+    assert "indirect call" in _values(virtual_call, Characteristic)
+
+    import_call = features("call", "ircall", slot, ptr=0x402100)
+    assert "indirect call" not in _values(import_call, Characteristic)
+    assert not _values(import_call, Bytes)
+
+
+def test_import_thunks_resolve_to_apis(snapshot: Snapshot) -> None:
+    jump = Instruction(0x401100, 6, "jmp", "jmp qword [rip]", "irjmp", ptr=0x403000)
+    call = Instruction(0x401000, 5, "call", "call 0x401100", "call", jump=0x401100)
+    functions = tuple(
+        Function(i.address, i.size, "f", (ModelBlock(i.address, i.size, instructions=(i,)),))
+        for i in (call, jump)
+    )
+    extractor = Radare2FeatureExtractor(replace(snapshot, functions=functions))
+    fh = next(extractor.get_functions())
+    bbh = next(extractor.get_basic_blocks(fh))
+    ih = next(extractor.get_instructions(fh, bbh))
+
+    assert "CreateFileW" in _values(list(extractor.extract_insn_features(fh, bbh, ih)), API)
+
+
+def test_android_os_and_unresolved_import(snapshot: Snapshot) -> None:
+    extractor = Radare2FeatureExtractor(
+        replace(snapshot, os="android", imports=(Symbol("exit", None),))
+    )
+
+    assert _values(list(extractor.extract_global_features()), OS) == {"android"}
+    assert (Import("exit"), NO_ADDRESS) in list(extractor.extract_file_features())

@@ -60,7 +60,7 @@ def _responses() -> dict[str, object]:
             ]
         },
         "afbj @ 0x401000": [{"addr": 0x401000, "size": 0x10, "jump": 0x401000, "fail": -1}],
-        "pxj 32 @ 0x402100": [1, 2, 3, 4],
+        "pxj 256 @ 0x402100": [1, 2, 3, 4],
         "fj": [{"name": "capa.api.user32.MessageBoxW", "offset": 0x404000}],
     }
 
@@ -125,3 +125,27 @@ def test_operand_details_come_from_aoj_when_pdfj_omits_them() -> None:
     snapshot = SnapshotBuilder(FakeR2(responses)).build()
 
     assert snapshot.functions[0].instructions[0].operands == tuple(operands)
+
+
+def test_strings_are_unescaped() -> None:
+    responses = _responses()
+    responses["izj"] = [{"string": r"C:\\new\n\e\x01", "vaddr": 0x402000}]
+
+    snapshot = SnapshotBuilder(FakeR2(responses)).build()
+
+    assert snapshot.strings[0].value == "C:\\new\n\x1b\x01"
+
+
+def test_elf_imports_use_got_slots_and_unresolved_imports_have_no_address() -> None:
+    responses = _responses()
+    responses["ij"] = {"bin": {"arch": "x86", "bits": 64, "class": "ELF64"}}
+    responses["iij"] = [{"name": "puts"}, {"name": "exit", "plt": 0x820}, {"name": "gone"}]
+    responses["irj"] = [
+        {"type": "ADD_64", "vaddr": 0x4000},
+        {"name": "puts", "vaddr": 0x4010},
+        {"name": "exit", "vaddr": 0x4018},
+    ]
+
+    imports = SnapshotBuilder(FakeR2(responses)).build().imports
+
+    assert [symbol.addresses for symbol in imports] == [(0x4010,), (0x820, 0x4018), ()]
